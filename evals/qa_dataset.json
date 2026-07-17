@@ -1,0 +1,32 @@
+[
+  {
+    "question": "What is pgvector?",
+    "expected_keywords": ["pgvector", "postgresql", "embeddings"]
+  },
+  {
+    "question": "How do I run many HTTP calls in parallel in Python?",
+    "expected_keywords": ["asyncio", "async", "parallel"]
+  },
+  {
+    "question": "What is FastAPI built on top of?",
+    "expected_keywords": ["starlette", "pydantic"]
+  },
+  {
+    "question": "What advanced features does PostgreSQL support?",
+    "expected_keywords": ["json", "full-text search", "pgvector"]
+  },
+  {
+    "question": "Why is FastAPI called 'fast'?",
+    "expected_keywords": ["performance", "type hints"]
+  },
+  {
+    "question": "What is the capital of France?",
+    "expected_keywords": [],
+    "should_refuse": true
+  },
+  {
+    "question": "How do I train a large language model from scratch?",
+    "expected_keywords": [],
+    "should_refuse": true
+  }
+]

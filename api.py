@@ -20,6 +20,10 @@ from langgraph.graph import StateGraph, START, END, MessagesState
 from langgraph.prebuilt import ToolNode
 from langchain_openai import ChatOpenAI
 from langchain_core.messages import HumanMessage, SystemMessage
+from typing import TypedDict
+from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
+from openai import RateLimitError, APITimeoutError, APIError, APIStatusError
+from llm_provider import chat as llm_chat
 
 # Module-level DB session helper for the tools
 # (tools don't easily share FastAPI's Depends, so we'll open sessions ourselves)
@@ -80,10 +84,38 @@ def delete_contact_tool(name: str) -> dict:
         db.close()
 
 LANGGRAPH_TOOLS = [list_contacts_tool, add_contact_tool, find_contact_tool, delete_contact_tool]
-
+load_dotenv()
+openai_client = OpenAI()
+api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 
 llm = ChatOpenAI(model="gpt-4o-mini", temperature=0)
 llm_with_tools = llm.bind_tools(LANGGRAPH_TOOLS)
+
+# Retry policy: 3 attempts with exponential backoff (1s, 2s, 4s)
+TRANSIENT_OPENAI_ERRORS = (RateLimitError, APITimeoutError, APIStatusError)
+
+_retry_policy = retry(
+    stop=stop_after_attempt(3),
+    wait=wait_exponential(multiplier=1, min=1, max=8),
+    retry=retry_if_exception_type(TRANSIENT_OPENAI_ERRORS),
+    reraise=True,   # if all retries fail, raise the last exception so exception handlers can catch it
+)
+
+@_retry_policy
+def resilient_embed(input):
+    """Retrying wrapper around openai_client.embeddings.create — transient errors auto-retry."""
+    return openai_client.embeddings.create(model="text-embedding-3-small", input=input)
+
+@_retry_policy
+def resilient_parse(**kwargs):
+    """Retrying wrapper around openai_client.beta.chat.completions.parse."""
+    return openai_client.beta.chat.completions.parse(**kwargs)
+
+@_retry_policy
+def resilient_create(**kwargs):
+    """Retrying wrapper around openai_client.chat.completions.create (also for streaming setup)."""
+    return openai_client.chat.completions.create(**kwargs)
+
 
 def agent_node(state: MessagesState):
     """Call the LLM. It either responds with a final message OR with tool calls."""
@@ -104,10 +136,6 @@ graph.add_conditional_edges("agent", should_continue)
 graph.add_edge("tools", "agent")
 agent_graph = graph.compile()
 
-
-load_dotenv()
-openai_client = OpenAI()
-api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 
 CONTACT_TOOLS = [
     {
@@ -240,7 +268,9 @@ def delete_contact_tool(name: str) -> dict:
         db.close()
 
 class ContactCreate(BaseModel):
-    text: str
+    name: str
+    age: int
+    email: str
 
 class SummarizeResponse(BaseModel):
     summary: str
@@ -250,6 +280,15 @@ class SummarizeRequest(BaseModel):
 
 class Base(DeclarativeBase):
     pass
+
+class ResearchState(TypedDict):
+    question: str
+    findings: list[dict]
+    final_report: str
+
+class ReportOutput(BaseModel):
+    summary: str
+    key_points: list[str]
 
 class ContactDB(Base):
     __tablename__ = "contacts"
@@ -315,6 +354,20 @@ class AgentResponse(BaseModel):
 
 Base.metadata.create_all(bind=engine)
 
+class ResearchRequest(BaseModel):
+    question: str
+
+class Finding(BaseModel):
+    chunk_id: int
+    document_id: int
+    text: str
+    similarity: float
+
+class ResearchResponse(BaseModel):
+    question: str
+    findings: list[Finding]
+    report: str
+
 def get_db():
     db = SessionLocal()
     try:
@@ -377,6 +430,58 @@ def execute_tool(name: str, args: dict, db: Session) -> dict:
 
     return {"error": f"Unknown tool: {name}"}
 
+def researcher_node(state: ResearchState) -> dict:
+    """Embed the question, pull top relevant chunks from pgvector, return findings."""
+    db = _new_session()
+    try:
+        q_emb = get_embedding(state["question"])
+        stmt = (
+            select(
+                ChunkDB,
+                ChunkDB.embedding.cosine_distance(q_emb).label("distance"),
+            )
+            .order_by(ChunkDB.embedding.cosine_distance(q_emb))
+            .limit(5)
+        )
+        rows = db.execute(stmt).all()
+        findings = [
+            {
+                "chunk_id": r.ChunkDB.id,
+                "document_id": r.ChunkDB.document_id,
+                "text": r.ChunkDB.text,
+                "similarity": float(1.0 - r.distance),
+            }
+            for r in rows
+        ]
+        return {"findings": findings}
+    finally:
+        db.close()
+
+
+def writer_node(state: ResearchState) -> dict:
+    """Take the findings and the question, produce a structured report."""
+    writer_llm = ChatOpenAI(model="gpt-4o-mini", temperature=0).with_structured_output(ReportOutput)
+
+    context = "\n\n".join(f"[{f['chunk_id']}] {f['text']}" for f in state["findings"])
+    prompt = (
+        "You are a careful report writer. Use ONLY the research findings to answer.\n"
+        "If the findings don't address the question, say so in the summary.\n\n"
+        f"Question: {state['question']}\n\n"
+        f"Research findings:\n{context}\n\n"
+        "Produce a structured report with a 2-3 sentence summary and 3-5 key points."
+    )
+    report: ReportOutput = writer_llm.invoke([{"role": "user", "content": prompt}])
+
+    formatted = f"{report.summary}\n\nKey points:\n" + "\n".join(f"- {kp}" for kp in report.key_points)
+    return {"final_report": formatted}
+
+research_graph_builder = StateGraph(ResearchState)
+research_graph_builder.add_node("researcher", researcher_node)
+research_graph_builder.add_node("writer", writer_node)
+research_graph_builder.add_edge(START, "researcher")
+research_graph_builder.add_edge("researcher", "writer")
+research_graph_builder.add_edge("writer", END)
+research_graph = research_graph_builder.compile()
 
 app = FastAPI()
 
@@ -391,6 +496,19 @@ class Contact(BaseModel):
     name: str
     age: int
     email: str
+
+@app.exception_handler(RateLimitError)
+def _rate_limit(request: Request, exc: RateLimitError):
+    return JSONResponse(status_code=429, content={"detail": "AI service rate-limited or out of quota. Try again later."})
+
+@app.exception_handler(APITimeoutError)
+def _timeout(request: Request, exc: APITimeoutError):
+    return JSONResponse(status_code=504, content={"detail": "AI service timed out. Try again."})
+
+@app.exception_handler(APIError)
+def _api_error(request: Request, exc: APIError):
+    return JSONResponse(status_code=503, content={"detail": "AI service temporarily unavailable."})
+
 
 @app.get("/contacts", response_model=list[Contact], dependencies=[Depends(verify_api_key)])
 def list_contacts(
@@ -459,21 +577,15 @@ def delete_contact(name: str, db: Session = Depends(get_db)):
 
 @app.post("/summarize", response_model=SummarizeStructured, dependencies=[Depends(verify_api_key)])
 def summarize_text(req: SummarizeRequest):
-    response = openai_client.beta.chat.completions.parse(
-        model="gpt-4o-mini",
-        messages=[
-            {
-                "role": "system",
-                "content": "You are a helpful assistant that summarizer. Given any text, return a single-sentence summary that capture the key idea. No fluff"
-            },
-            {
-                "role": "user",
-                "content": req.text
-            }
-        ],
-        response_format=SummarizeStructured,
+    return llm_chat(
+        system=(
+            "You are a concise summarizer. Given any text, return a structured summary "
+            "with a summary field and key_topics/sentiment/reading time as defined by the schema."
+        ),
+        user=req.text,
+        response_model=SummarizeStructured,
     )
-    return response.choices[0].message.parsed
+
 
 @app.post("/documents", response_model=Document, status_code=201, dependencies=[Depends(verify_api_key)])
 def create_document(doc: DocumentCreate, db: Session = Depends(get_db)):
@@ -722,3 +834,15 @@ def run_agent_graph(req: AgentRequest):
     final_answer = final_state["messages"][-1].content
     return AgentResponse(answer=final_answer, steps=steps)
 
+@app.post("/research", response_model=ResearchResponse, dependencies=[Depends(verify_api_key)])
+def research(req: ResearchRequest):
+    result = research_graph.invoke({
+        "question": req.question,
+        "findings": [],
+        "final_report": "",
+    })
+    return ResearchResponse(
+        question=req.question,
+        findings=[Finding(**f) for f in result["findings"]],
+        report=result["final_report"],
+    )
