@@ -13,6 +13,13 @@ contacts_api.json
 .env
 digest_log.md
 
+# Node / Next.js
+web/node_modules/
+web/.next/
+web/out/
+web/.env*.local
+web/next-env.d.ts
+
 # OS / editor noise
 .DS_Store
 .vscode/

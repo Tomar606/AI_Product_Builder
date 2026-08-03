@@ -23,6 +23,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from typing import TypedDict
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
 from openai import RateLimitError, APITimeoutError, APIError, APIStatusError
+from fastapi.middleware.cors import CORSMiddleware
 from llm_provider import chat as llm_chat
 
 # Module-level DB session helper for the tools
@@ -484,6 +485,14 @@ research_graph_builder.add_edge("writer", END)
 research_graph = research_graph_builder.compile()
 
 app = FastAPI()
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:3000"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 class ContactCreate(BaseModel):
     name: str
