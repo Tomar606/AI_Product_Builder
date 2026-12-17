@@ -1,25 +1,123 @@
 # AI Product Builder
 
-My journey to becoming a technical product builder for AI systems.
+A hands-on build log that starts at Python basics and ends with a working AI backend: document Q&A with cited sources, tool-calling agents, an eval runner and a small Next.js frontend. Built between May and August 2026, one step per commit.
 
-## Week 1 — Python Fundamentals
-- Variables, functions, loops, error handling
-- Lists, dicts, list-of-dicts
-- File I/O + JSON (persistent storage)
-- HTTP requests with `requests`
-- Async + parallel HTTP with `httpx` + `asyncio`
+## What it does
 
-## Files
-- `main.py` — Day 1 input/loop/error handling
-- `day2.py` — Functions, lists, dicts
-- `contacts.py` — In-memory contact book with JSON persistence
-- `day3.py` — Files + JSON practice
-- `day4.py` — GitHub profile CLI (sync HTTP)
-- `day5.py` — Multi-user fetcher (async parallel HTTP)
+- **Document Q&A (RAG).** Documents are split into overlapping chunks, embedded, and stored in PostgreSQL with pgvector. `/ask` retrieves the closest chunks, answers only from them, and returns the IDs of the chunks it cites. If the answer is not in the documents, the model is told to say so.
+- **Agents, built twice.** The same contacts assistant is written first as a plain tool-calling loop with a step limit (`/agent`), then as a LangGraph graph (`/agent/graph`), so the two approaches can be compared side by side.
+- **Two-step research flow.** `/research` runs a researcher node that finds relevant chunks, then a writer node that turns them into a structured report.
+- **Swappable model provider.** `llm_provider.py` puts OpenAI and Gemini behind one function, chosen with an environment variable. `/summarize` uses it; the other endpoints call OpenAI directly.
+- **Evals.** `evals/run_evals.py` scores `/ask` on keyword coverage, on refusing questions the documents cannot answer, and with a second model acting as judge.
+- **Scheduled digest.** `automations/daily_digest.py` calls `/ask` on a schedule and appends the answer to a markdown log.
 
-## Setup
-\`\`\`bash
+## Endpoints
+
+Every endpoint needs an `X-API-Key` header.
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /contacts`, `POST /contacts` | List (with optional age filters) and create contacts |
+| `GET`, `PUT`, `DELETE /contacts/{name}` | Read, update and delete one contact |
+| `POST /summarize` | Structured summary: topics, sentiment, reading time |
+| `POST /documents`, `GET /documents` | Store and list documents |
+| `GET /search` | Semantic search over chunks |
+| `POST /ask` | Grounded answer with cited chunk IDs |
+| `POST /ask/stream` | The same question flow, streamed as plain text |
+| `POST /agent` | Contacts agent, hand-written tool loop |
+| `POST /agent/graph` | Contacts agent, LangGraph version |
+| `POST /research` | Researcher and writer graph |
+
+## Stack
+
+Python, FastAPI, Pydantic, SQLAlchemy, PostgreSQL with pgvector, OpenAI, Gemini, LangGraph, Next.js, TypeScript, Tailwind CSS.
+
+## Run it
+
+You need Python, PostgreSQL with the [pgvector](https://github.com/pgvector/pgvector) extension, Node.js and an OpenAI API key.
+
+**1. Database**
+
+```bash
+createdb ai_product_builder
+psql ai_product_builder -c "CREATE EXTENSION vector"
+```
+
+**2. API**
+
+```bash
 python -m venv venv
 source venv/bin/activate
-pip install requests httpx
-\`\`\`
+pip install -r requirements.txt
+```
+
+Create a `.env` file in the project root:
+
+```bash
+OPENAI_API_KEY=your-openai-key
+API_KEY=any-secret-you-choose
+DATABASE_URL=postgresql://localhost/ai_product_builder
+# Optional: use Gemini for /summarize
+# LLM_PROVIDER=gemini
+# GEMINI_API_KEY=your-gemini-key
+```
+
+```bash
+uvicorn api:app --reload --port 8081
+```
+
+Tables are created on first start. Interactive docs are at `http://127.0.0.1:8081/docs`.
+
+**3. Ask something**
+
+```bash
+curl -X POST http://127.0.0.1:8081/documents \
+  -H "X-API-Key: $API_KEY" -H "Content-Type: application/json" \
+  -d '{"text": "pgvector is a PostgreSQL extension for storing and searching embeddings."}'
+
+curl -X POST http://127.0.0.1:8081/ask \
+  -H "X-API-Key: $API_KEY" -H "Content-Type: application/json" \
+  -d '{"question": "What is pgvector?"}'
+```
+
+Set `API_KEY` in your shell first, to the same value as in `.env`.
+
+**4. Frontend (optional)**
+
+Create `web/.env.local`:
+
+```bash
+NEXT_PUBLIC_API_URL=http://127.0.0.1:8081
+NEXT_PUBLIC_API_KEY=the-same-API_KEY
+```
+
+```bash
+cd web
+npm install
+npm run dev
+```
+
+`NEXT_PUBLIC_` values are visible in the browser, so this setup is for local use only.
+
+**5. Evals and digest (optional)**
+
+```bash
+python evals/run_evals.py
+python automations/daily_digest.py
+```
+
+The eval questions in `evals/qa_dataset.json` cover pgvector, FastAPI, PostgreSQL and async Python, so add documents on those topics first. The digest runs every 30 seconds by default for demo purposes; the daily schedule is noted in the file.
+
+## Project layout
+
+```
+api.py                       FastAPI app: contacts, RAG, agents, research
+llm_provider.py              OpenAI and Gemini behind one chat function
+evals/                       Eval questions and runner
+automations/                 Scheduled digest
+web/                         Next.js frontend for /ask
+hn.py                        Async Hacker News top stories fetcher
+main.py, day3.py to day5.py,
+contacts.py                  Week 1 Python exercises
+embed_test.py, openAI_test.py  First OpenAI API experiments
+```
