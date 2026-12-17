@@ -1,6 +1,6 @@
 import os
 from fastapi.security import APIKeyHeader
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import create_engine, select
 from sqlalchemy.exc import IntegrityError
@@ -12,7 +12,7 @@ from typing import Literal
 import numpy as np
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import ForeignKey
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 import json
 from typing import Any
 from langchain_core.tools import tool
@@ -212,62 +212,6 @@ def verify_api_key(provided_key: str | None = Depends(api_key_header)):
     if provided_key != expected:
         raise HTTPException(status_code=401, detail="Invalid or missing API key")
     
-def _new_session():
-    return SessionLocal()
-
-@tool
-def list_contacts_tool() -> dict:
-    """List all contacts in the database. Returns a list of contacts with id, name, age, email."""
-    db = _new_session()
-    try:
-        contacts = db.scalars(select(ContactDB)).all()
-        return {"contacts": [{"id": c.id, "name": c.name, "age": c.age, "email": c.email} for c in contacts]}
-    finally:
-        db.close()
-
-@tool
-def add_contact_tool(name: str, age: int, email: str) -> dict:
-    """Add a new contact to the database. Use when the user wants to create or save a new contact."""
-    db = _new_session()
-    try:
-        db_c = ContactDB(name=name, age=age, email=email)
-        db.add(db_c)
-        try:
-            db.commit()
-            db.refresh(db_c)
-            return {"id": db_c.id, "name": db_c.name, "age": db_c.age, "email": db_c.email}
-        except IntegrityError:
-            db.rollback()
-            return {"error": f"Contact named '{name}' already exists"}
-    finally:
-        db.close()
-
-@tool
-def find_contact_tool(name: str) -> dict:
-    """Find a single contact by their exact name. Returns the contact's details or an error if not found."""
-    db = _new_session()
-    try:
-        c = db.scalars(select(ContactDB).where(ContactDB.name == name)).first()
-        if c is None:
-            return {"error": f"No contact named '{name}'"}
-        return {"id": c.id, "name": c.name, "age": c.age, "email": c.email}
-    finally:
-        db.close()
-
-@tool
-def delete_contact_tool(name: str) -> dict:
-    """Delete a contact by name. Use ONLY when the user explicitly asks to delete or remove a contact."""
-    db = _new_session()
-    try:
-        c = db.scalars(select(ContactDB).where(ContactDB.name == name)).first()
-        if c is None:
-            return {"error": f"No contact named '{name}'"}
-        db.delete(c)
-        db.commit()
-        return {"deleted": True, "name": name}
-    finally:
-        db.close()
-
 class ContactCreate(BaseModel):
     name: str
     age: int
@@ -494,11 +438,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-class ContactCreate(BaseModel):
-    name: str
-    age: int
-    email: str
-
 class Contact(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: int
@@ -691,39 +630,6 @@ def ask(req: AskRequest, db: Session = Depends(get_db)):
     )
     return response.choices[0].message.parsed
 
-
-@app.post("/ask/stream", dependencies=[Depends(verify_api_key)])
-def ask_stream(req: AskRequest, db: Session = Depends(get_db)):
-    first = db.scalars(select(ChunkDB).limit(1)).first()
-    if first is None:
-        raise HTTPException(status_code=400, detail="No documents stored yet.")
-
-    q_emb = get_embedding(req.question)
-    stmt = (
-        select(ChunkDB)
-        .order_by(ChunkDB.embedding.cosine_distance(q_emb))
-        .limit(req.k)
-    )
-    top_chunks = db.scalars(stmt).all()
-    context = "\n\n".join(f"[{c.id}] {c.text}" for c in top_chunks)
-
-    # ↓ FROM HERE, 4 SPACES (one level inside ask_stream)
-    def token_stream():
-        stream = openai_client.chat.completions.create(
-            model="gpt-4o-mini",
-            temperature=0.0,
-            messages=[
-                {"role": "system", "content": "You answer questions using ONLY the provided context. If the answer isn't in the context, say 'I don't have enough information to answer that.' Use the context to construct a complete, helpful answer when the information is present."},
-                {"role": "user", "content": f"Context:\n{context}\n\nQuestion: {req.question}"},
-            ],
-            stream=True,
-        )
-        for chunk in stream:
-            delta = chunk.choices[0].delta.content
-            if delta:
-                yield delta
-
-    return StreamingResponse(token_stream(), media_type="text/plain")
 
 @app.post("/ask/stream", dependencies=[Depends(verify_api_key)])
 def ask_stream(req: AskRequest, db: Session = Depends(get_db)):
