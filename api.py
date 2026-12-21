@@ -321,10 +321,7 @@ def get_db():
         db.close()
 
 def get_embedding(text: str) -> list[float]:
-    response = openai_client.embeddings.create(
-        model="text-embedding-3-small",
-        input=text,
-    )
+    response = resilient_embed(text)
     return response.data[0].embedding
 
 def cosine_sim(a: list[float], b: list[float]) -> float:
@@ -546,10 +543,7 @@ def create_document(doc: DocumentCreate, db: Session = Depends(get_db)):
     chunks = chunk_text(doc.text)
 
     # 3. Embed all chunks in ONE batched API call (cheaper + faster)
-    response = openai_client.embeddings.create(
-        model="text-embedding-3-small",
-        input=chunks,
-    )
+    response = resilient_embed(chunks)
     chunk_embeddings = [item.embedding for item in response.data]
 
     # 4. Insert chunk rows
@@ -609,7 +603,7 @@ def ask(req: AskRequest, db: Session = Depends(get_db)):
     # Context labels each chunk with its ID
     context = "\n\n".join(f"[{c.id}] {c.text}" for c in top_chunks)
 
-    response = openai_client.beta.chat.completions.parse(
+    response = resilient_parse(
         model="gpt-4o-mini",
         messages=[
             {
@@ -628,7 +622,11 @@ def ask(req: AskRequest, db: Session = Depends(get_db)):
         ],
         response_format=AskResponse,
     )
-    return response.choices[0].message.parsed
+    result = response.choices[0].message.parsed
+    # Only keep citations that point at chunks the model was actually given
+    given = {c.id for c in top_chunks}
+    result.sources = [source for source in result.sources if source in given]
+    return result
 
 
 @app.post("/ask/stream", dependencies=[Depends(verify_api_key)])
@@ -648,7 +646,7 @@ def ask_stream(req: AskRequest, db: Session = Depends(get_db)):
 
     # ↓ FROM HERE, 4 SPACES (one level inside ask_stream)
     def token_stream():
-        stream = openai_client.chat.completions.create(
+        stream = resilient_create(
             model="gpt-4o-mini",
             temperature=0.0,
             messages=[
@@ -681,7 +679,7 @@ def run_agent(req: AgentRequest, db: Session = Depends(get_db)):
     steps: list[AgentStep] = []
 
     for _ in range(req.max_steps):
-        response = openai_client.chat.completions.create(
+        response = resilient_create(
             model="gpt-4o-mini",
             messages=messages,
             tools=CONTACT_TOOLS,

@@ -10,7 +10,7 @@ async def fetch_user(client,username):
         data = response.json()
         print(f"Name: {data['name']}")
     else:
-        print(f"Failed to fetch data for {username}. Status code: {respone.status_code})")
+        print(f"Failed to fetch data for {username}. Status code: {response.status_code}")
 
 async def main():
     start = time.time()

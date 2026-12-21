@@ -1,10 +1,12 @@
 # AI Product Builder
 
+[![CI](https://github.com/Tomar606/AI_Product_Builder/actions/workflows/ci.yml/badge.svg)](https://github.com/Tomar606/AI_Product_Builder/actions/workflows/ci.yml)
+
 A hands-on build log that starts at Python basics and ends with a working AI backend: document Q&A with cited sources, tool-calling agents, an eval runner and a small Next.js frontend. Built between May and August 2026, one step per commit.
 
 ## What it does
 
-- **Document Q&A (RAG).** Documents are split into overlapping chunks, embedded, and stored in PostgreSQL with pgvector. `/ask` retrieves the closest chunks, answers only from them, and returns the IDs of the chunks it cites. If the answer is not in the documents, the model is told to say so.
+- **Document Q&A (RAG).** Documents are split into overlapping chunks, embedded, and stored in PostgreSQL with pgvector. `/ask` retrieves the closest chunks, answers only from them, and returns the IDs of the chunks it cites. Any ID the model was not given is dropped. If the answer is not in the documents, the model is told to say so.
 - **Agents, built twice.** The same contacts assistant is written first as a plain tool-calling loop with a step limit (`/agent`), then as a LangGraph graph (`/agent/graph`), so the two approaches can be compared side by side.
 - **Two-step research flow.** `/research` runs a researcher node that finds relevant chunks, then a writer node that turns them into a structured report.
 - **Swappable model provider.** `llm_provider.py` puts OpenAI and Gemini behind one function, chosen with an environment variable. `/summarize` uses it; the other endpoints call OpenAI directly.
@@ -51,15 +53,10 @@ source venv/bin/activate
 pip install -r requirements.txt
 ```
 
-Create a `.env` file in the project root:
+Copy the settings file and fill in your keys:
 
 ```bash
-OPENAI_API_KEY=your-openai-key
-API_KEY=any-secret-you-choose
-DATABASE_URL=postgresql://localhost/ai_product_builder
-# Optional: use Gemini for /summarize
-# LLM_PROVIDER=gemini
-# GEMINI_API_KEY=your-gemini-key
+cp .env.example .env
 ```
 
 ```bash
@@ -108,16 +105,25 @@ python automations/daily_digest.py
 
 The eval questions in `evals/qa_dataset.json` cover pgvector, FastAPI, PostgreSQL and async Python, so add documents on those topics first. The digest runs every 30 seconds by default for demo purposes; the daily schedule is noted in the file.
 
+## Tests
+
+The tests run the API against a real Postgres database and replace the OpenAI calls, so they need no key and cost nothing. They clear their database on every run, so keep it separate.
+
+```bash
+createdb ai_product_builder_test
+psql ai_product_builder_test -c "CREATE EXTENSION vector"
+pip install pytest
+pytest
+```
+
 ## Project layout
 
 ```
-api.py                       FastAPI app: contacts, RAG, agents, research
-llm_provider.py              OpenAI and Gemini behind one chat function
-evals/                       Eval questions and runner
-automations/                 Scheduled digest
-web/                         Next.js frontend for /ask
-hn.py                        Async Hacker News top stories fetcher
-main.py, day3.py to day5.py,
-contacts.py                  Week 1 Python exercises
-embed_test.py, openAI_test.py  First OpenAI API experiments
+api.py              FastAPI app: contacts, document Q&A, agents, research
+llm_provider.py     OpenAI and Gemini behind one chat function
+tests/              API tests against Postgres
+evals/              Eval questions and runner
+automations/        Scheduled digest
+web/                Next.js frontend for /ask
+learning/           The first weeks: Python exercises and first API calls
 ```

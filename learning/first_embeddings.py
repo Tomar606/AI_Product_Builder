@@ -8,15 +8,15 @@ client = OpenAI()
 texts = [
     "The cat sat on the mat",
     "A feline rested on a rug",
-    "The stock market is volatile toda",
+    "The stock market is volatile today",
 ]
 
-respone = client.embeddings.create(
+response = client.embeddings.create(
     model="text-embedding-3-small",
     input=texts,
 )
 
-embedding = [item.embedding for item in respone.data]
+embedding = [item.embedding for item in response.data]
 
 print(f"Got {len(embedding)} embeddings, each of dimension {len(embedding[0])} dimensions.")
 print(f"First 5 numbers of embedding[0]: {embedding[0][:5]}")
