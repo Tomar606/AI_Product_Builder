@@ -3,6 +3,7 @@ import os
 from types import SimpleNamespace
 
 import pytest
+from langchain_core.messages import AIMessage
 
 os.environ["API_KEY"] = "test-key"
 os.environ["OPENAI_API_KEY"] = "not-a-real-key"
@@ -90,3 +91,74 @@ def test_chunks_overlap_and_cover_the_whole_text():
     assert all(a[-50:] == b[:50] for a, b in zip(chunks, chunks[1:]))
     assert chunks[0] + "".join(c[50:] for c in chunks[1:]) == text
     assert api.chunk_text("short") == ["short"]
+
+
+def test_renaming_onto_an_existing_contact_is_a_conflict(client):
+    client.post("/contacts", json={"name": "Asha", "age": 30, "email": "a@example.com"})
+    client.post("/contacts", json={"name": "Ravi", "age": 25, "email": "r@example.com"})
+    response = client.put("/contacts/Ravi", json={"name": "Asha", "age": 25, "email": "r@example.com"})
+    assert response.status_code == 409
+    assert client.get("/contacts/Ravi").json()["email"] == "r@example.com"
+
+
+@pytest.mark.parametrize("k", [0, -1, 1000])
+def test_out_of_range_k_is_rejected(client, k):
+    client.post("/documents", json={"text": "A tiger sleeps all day."})
+    assert client.get("/search", params={"q": "tiger", "k": k}).status_code == 422
+    assert client.post("/ask", json={"question": "tiger?", "k": k}).status_code == 422
+
+
+def test_empty_document_is_rejected(client):
+    assert client.post("/documents", json={"text": ""}).status_code == 422
+
+
+class ScriptedModel:
+    """Stands in for the tool-calling model. Plays the scripted replies in order,
+    then keeps asking for another tool call, like a model that never finishes."""
+
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.calls = 0
+
+    def invoke(self, messages):
+        self.calls += 1
+        if self.replies:
+            return self.replies.pop(0)
+        return AIMessage(content="", tool_calls=[
+            {"name": "list_contacts_tool", "args": {}, "id": f"loop{self.calls}"}
+        ])
+
+
+def test_graph_agent_matches_each_result_to_its_own_tool_call(client, monkeypatch):
+    client.post("/contacts", json={"name": "Asha", "age": 30, "email": "a@example.com"})
+    model = ScriptedModel([
+        AIMessage(content="", tool_calls=[
+            {"name": "find_contact_tool", "args": {"name": "Asha"}, "id": "call_1"},
+            {"name": "find_contact_tool", "args": {"name": "Nobody"}, "id": "call_2"},
+        ]),
+        AIMessage(content="Found Asha; Nobody is not saved."),
+    ])
+    monkeypatch.setattr(api, "llm_with_tools", model)
+
+    body = client.post("/agent/graph", json={"query": "Find Asha and Nobody"}).json()
+    assert body["answer"] == "Found Asha; Nobody is not saved."
+    assert [s["args"]["name"] for s in body["steps"]] == ["Asha", "Nobody"]
+    assert body["steps"][0]["result"]["email"] == "a@example.com"
+    assert body["steps"][1]["result"] == {"error": "No contact named 'Nobody'"}
+
+
+def test_graph_agent_stops_at_max_steps(client, monkeypatch):
+    model = ScriptedModel([])
+    monkeypatch.setattr(api, "llm_with_tools", model)
+
+    response = client.post("/agent/graph", json={"query": "loop", "max_steps": 3})
+    assert response.status_code == 200
+    body = response.json()
+    assert model.calls == 3
+    assert len(body["steps"]) == 3
+    assert body["answer"] == api.AGENT_STOPPED
+
+
+def test_both_agents_share_the_same_step_cap(client):
+    assert client.post("/agent", json={"query": "x", "max_steps": 0}).status_code == 422
+    assert client.post("/agent/graph", json={"query": "x", "max_steps": 0}).status_code == 422

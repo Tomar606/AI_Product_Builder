@@ -1,7 +1,7 @@
 import os
 from fastapi.security import APIKeyHeader
-from fastapi import FastAPI, HTTPException, Request
-from pydantic import BaseModel, ConfigDict
+from fastapi import FastAPI, HTTPException, Query, Request
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import create_engine, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker, DeclarativeBase, Mapped, mapped_column, Session
@@ -19,7 +19,8 @@ from langchain_core.tools import tool
 from langgraph.graph import StateGraph, START, END, MessagesState
 from langgraph.prebuilt import ToolNode
 from langchain_openai import ChatOpenAI
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langgraph.errors import GraphRecursionError
 from typing import TypedDict
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
 from openai import RateLimitError, APITimeoutError, APIError, APIStatusError
@@ -263,7 +264,7 @@ class SummarizeStructured(BaseModel):
     estimated_reading_time_minutes: int
     
 class DocumentCreate(BaseModel):
-    text: str
+    text: str = Field(min_length=1)
 
 class Document(BaseModel):
     id: int
@@ -275,9 +276,13 @@ class ChunkResult(BaseModel):
     text: str
     similarity: float 
 
+MAX_K = 20
+MAX_AGENT_STEPS = 25
+AGENT_STOPPED = "(agent stopped after max_steps without finishing)"
+
 class AskRequest(BaseModel):
     question: str
-    k: int = 3   # how many docs to retrieve (optional default)
+    k: int = Field(default=3, ge=1, le=MAX_K)   # how many chunks to retrieve
 
 class AskResponse(BaseModel):
     answer: str
@@ -285,7 +290,7 @@ class AskResponse(BaseModel):
 
 class AgentRequest(BaseModel):
     query: str
-    max_steps: int = 10   # safety cap to avoid runaway loops
+    max_steps: int = Field(default=10, ge=1, le=MAX_AGENT_STEPS)   # model calls allowed per request
 
 class AgentStep(BaseModel):
     tool: str
@@ -503,7 +508,14 @@ def update_contact(name: str, contact: ContactCreate, db: Session = Depends(get_
     db_contact.name = contact.name
     db_contact.age = contact.age
     db_contact.email = contact.email
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail=f"Contact with name '{contact.name}' already exists"
+        )
     db.refresh(db_contact)
     return db_contact
 
@@ -564,7 +576,7 @@ def list_documents(db: Session = Depends(get_db)):
 
 
 @app.get("/search", response_model=list[ChunkResult], dependencies=[Depends(verify_api_key)])
-def search(q: str, k: int = 3, db: Session = Depends(get_db)):
+def search(q: str, k: int = Query(default=3, ge=1, le=MAX_K), db: Session = Depends(get_db)):
     q_emb = get_embedding(q)
     stmt = (
         select(
@@ -718,7 +730,7 @@ def run_agent(req: AgentRequest, db: Session = Depends(get_db)):
         # loop continues — LLM sees the tool results and decides next move
 
     # Hit max_steps without a final answer
-    return AgentResponse(answer="(agent stopped after max_steps without finishing)", steps=steps)
+    return AgentResponse(answer=AGENT_STOPPED, steps=steps)
 
 @app.post("/agent/graph", response_model=AgentResponse, dependencies=[Depends(verify_api_key)])
 def run_agent_graph(req: AgentRequest):
@@ -730,22 +742,39 @@ def run_agent_graph(req: AgentRequest):
         HumanMessage(content=req.query),
     ]
 
-    final_state = agent_graph.invoke({"messages": initial_messages})
+    # Each round is an agent step plus a tools step, so this allows max_steps
+    # model calls, the same cap as the hand-written loop in /agent.
+    state = {"messages": initial_messages}
+    finished = True
+    try:
+        for state in agent_graph.stream(
+            {"messages": initial_messages},
+            config={"recursion_limit": 2 * req.max_steps},
+            stream_mode="values",
+        ):
+            pass
+    except GraphRecursionError:
+        finished = False
 
-    # Extract steps from the tool messages
-    steps = []
-    for m in final_state["messages"]:
-        if hasattr(m, "tool_calls") and m.tool_calls:
+    # Match each tool result to its call by ID: one model turn can make several calls
+    steps: list[AgentStep] = []
+    by_call_id: dict[str, AgentStep] = {}
+    for m in state["messages"]:
+        if isinstance(m, AIMessage):
             for tc in m.tool_calls:
-                steps.append(AgentStep(tool=tc["name"], args=tc["args"], result={}))
-        if m.__class__.__name__ == "ToolMessage" and steps:
+                step = AgentStep(tool=tc["name"], args=tc["args"], result={})
+                steps.append(step)
+                by_call_id[tc["id"]] = step
+        elif isinstance(m, ToolMessage) and m.tool_call_id in by_call_id:
             try:
-                steps[-1].result = json.loads(m.content) if isinstance(m.content, str) else m.content
-            except Exception:
-                steps[-1].result = {"raw": m.content}
+                result = json.loads(m.content) if isinstance(m.content, str) else m.content
+            except ValueError:
+                result = {"raw": m.content}
+            by_call_id[m.tool_call_id].result = result
 
-    final_answer = final_state["messages"][-1].content
-    return AgentResponse(answer=final_answer, steps=steps)
+    if not finished:
+        return AgentResponse(answer=AGENT_STOPPED, steps=steps)
+    return AgentResponse(answer=state["messages"][-1].content, steps=steps)
 
 @app.post("/research", response_model=ResearchResponse, dependencies=[Depends(verify_api_key)])
 def research(req: ResearchRequest):

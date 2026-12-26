@@ -7,7 +7,7 @@ A hands-on build log that starts at Python basics and ends with a working AI bac
 ## What it does
 
 - **Document Q&A (RAG).** Documents are split into overlapping chunks, embedded, and stored in PostgreSQL with pgvector. `/ask` retrieves the closest chunks, answers only from them, and returns the IDs of the chunks it cites. Any ID the model was not given is dropped. If the answer is not in the documents, the model is told to say so.
-- **Agents, built twice.** The same contacts assistant is written first as a plain tool-calling loop with a step limit (`/agent`), then as a LangGraph graph (`/agent/graph`), so the two approaches can be compared side by side.
+- **Agents, built twice.** The same contacts assistant is written first as a plain tool-calling loop with a step limit (`/agent`), then as a LangGraph graph (`/agent/graph`), so the two approaches can be compared side by side. Both stop after `max_steps` model calls (default 10, at most 25) and report every tool call with its own result.
 - **Two-step research flow.** `/research` runs a researcher node that finds relevant chunks, then a writer node that turns them into a structured report.
 - **Swappable model provider.** `llm_provider.py` puts OpenAI and Gemini behind one function, chosen with an environment variable. `/summarize` uses it; the other endpoints call OpenAI directly.
 - **Evals.** `evals/run_evals.py` scores `/ask` on keyword coverage, on refusing questions the documents cannot answer, and with a second model acting as judge.
@@ -115,6 +115,13 @@ psql ai_product_builder_test -c "CREATE EXTENSION vector"
 pip install pytest
 pytest
 ```
+
+## Known limits
+
+- `/ask/stream` streams plain text and does not return cited chunk IDs; use `/ask` when you need sources.
+- One shared API key and one shared contacts table: there are no per-user accounts.
+- Only `/summarize` goes through the provider switch; the other endpoints need an OpenAI key.
+- `k` for `/search` and `/ask` must be between 1 and 20.
 
 ## Project layout
 
