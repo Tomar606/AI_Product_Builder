@@ -103,7 +103,7 @@ python evals/run_evals.py
 python automations/daily_digest.py
 ```
 
-The eval questions in `evals/qa_dataset.json` cover pgvector, FastAPI, PostgreSQL and async Python, so add documents on those topics first. The digest runs every 30 seconds by default for demo purposes; the daily schedule is noted in the file.
+The eval questions in `evals/qa_dataset.json` cover pgvector, FastAPI, PostgreSQL and async Python, so add documents on those topics first. If a question cannot be asked (the API is down, a timeout), the runner reports it, leaves it out of the averages instead of scoring it as zero, and exits with 1. The digest runs every 30 seconds by default for demo purposes; the daily schedule is noted in the file.
 
 ## Tests
 
@@ -115,6 +115,8 @@ psql ai_product_builder_test -c "CREATE EXTENSION vector"
 pip install pytest
 pytest
 ```
+
+`tests/test_evals.py` checks the eval scoring (refusal detection, keyword coverage, averages, exit code) and needs no database.
 
 ## Known limits
 

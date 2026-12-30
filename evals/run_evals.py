@@ -1,7 +1,11 @@
-"""Eval runner for the /ask endpoint. Measures keyword coverage, refusal accuracy, and LLM-judge score."""
+"""Eval runner for the /ask endpoint. Measures keyword coverage, refusal accuracy and a judge score.
+
+Exits with 1 when a question could not be asked, so a broken run is never read as a good one.
+"""
 import json
 import os
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
@@ -9,18 +13,36 @@ from dotenv import load_dotenv
 from openai import OpenAI
 from pydantic import BaseModel
 
-# Load .env from project root (evals/ is one level down)
-load_dotenv(Path(__file__).parent.parent / ".env")
-
 API_URL = os.environ.get("API_URL", "http://127.0.0.1:8081")
-API_KEY = os.environ["API_KEY"]
-
-openai_client = OpenAI()
+REFUSAL_PHRASES = ("don't have enough information", "i don't know", "not in the context")
 
 
 class JudgeGrade(BaseModel):
-    score: int    # 0-5
+    score: int    # 0 to 5
     reasoning: str
+
+
+@dataclass
+class Result:
+    question: str
+    should_refuse: bool
+    error: str = ""
+    answer: str = ""
+    sources: tuple = ()
+    refused: bool = False
+    coverage: float | None = None
+    judge: JudgeGrade | None = None
+
+
+@dataclass
+class Summary:
+    asked: int
+    errors: int
+    coverage: float | None
+    judge: float | None
+    over_refusals: int
+    should_refuse: int
+    refused_correctly: int
 
 
 def load_dataset() -> list[dict]:
@@ -32,7 +54,7 @@ def call_ask(question: str) -> dict:
     """Hit the /ask endpoint. Returns {answer, sources}."""
     r = httpx.post(
         f"{API_URL}/ask",
-        headers={"X-API-Key": API_KEY, "Content-Type": "application/json"},
+        headers={"X-API-Key": os.environ["API_KEY"], "Content-Type": "application/json"},
         json={"question": question},
         timeout=60,
     )
@@ -41,12 +63,9 @@ def call_ask(question: str) -> dict:
 
 
 def is_refusal(answer: str) -> bool:
-    lower = answer.lower()
-    return any(phrase in lower for phrase in [
-        "don't have enough information",
-        "i don't know",
-        "not in the context",
-    ])
+    # Models often write a curly apostrophe ("don\u2019t"), which would miss every phrase.
+    lower = answer.lower().replace("\u2019", "'")
+    return any(phrase in lower for phrase in REFUSAL_PHRASES)
 
 
 def keyword_coverage(answer: str, keywords: list[str]) -> float:
@@ -59,11 +78,11 @@ def keyword_coverage(answer: str, keywords: list[str]) -> float:
 
 
 def llm_judge(question: str, expected_keywords: list[str], actual: str) -> JudgeGrade:
-    """A separate LLM grades whether the actual answer covers the expected content."""
+    """A separate model grades whether the actual answer covers the expected content."""
     if is_refusal(actual):
-        return JudgeGrade(score=0, reasoning="Model refused (may or may not be correct — check should_refuse separately)")
+        return JudgeGrade(score=0, reasoning="Refused, although the question has an answer")
 
-    completion = openai_client.beta.chat.completions.parse(
+    completion = OpenAI().beta.chat.completions.parse(
         model="gpt-4o-mini",
         temperature=0,
         messages=[
@@ -91,66 +110,81 @@ def llm_judge(question: str, expected_keywords: list[str], actual: str) -> Judge
     return completion.choices[0].message.parsed
 
 
-def main():
+def evaluate(item: dict, ask=None, judge=None) -> Result:
+    ask, judge = ask or call_ask, judge or llm_judge
+    question = item["question"]
+    keywords = item.get("expected_keywords", [])
+    result = Result(question, should_refuse=item.get("should_refuse", False))
+    try:
+        response = ask(question)
+    except Exception as e:
+        result.error = str(e) or type(e).__name__
+        return result
+    result.answer, result.sources = response["answer"], tuple(response["sources"])
+    result.refused = is_refusal(result.answer)
+    if not result.should_refuse:
+        result.coverage = keyword_coverage(result.answer, keywords)
+        result.judge = judge(question, keywords, result.answer)
+    return result
+
+
+def summarize(results: list[Result]) -> Summary:
+    """Averages cover only the questions that were actually asked."""
+    asked = [r for r in results if not r.error]
+    answerable = [r for r in asked if not r.should_refuse]
+    unanswerable = [r for r in asked if r.should_refuse]
+    return Summary(
+        asked=len(asked),
+        errors=len(results) - len(asked),
+        coverage=sum(r.coverage for r in answerable) / len(answerable) if answerable else None,
+        judge=sum(r.judge.score for r in answerable) / len(answerable) if answerable else None,
+        over_refusals=sum(r.refused for r in answerable),
+        should_refuse=len(unanswerable),
+        refused_correctly=sum(r.refused for r in unanswerable),
+    )
+
+
+def show(index: int, total: int, r: Result) -> None:
+    print(f"[{index}/{total}] {r.question}")
+    if r.error:
+        print(f"    ERROR: {r.error}\n")
+        return
+    print(f"    answer: {r.answer[:110]}...")
+    print(f"    sources: {list(r.sources)}")
+    if r.should_refuse:
+        print(f"    should_refuse=True, refused={r.refused} {'ok' if r.refused else 'WRONG'}")
+    else:
+        print(f"    coverage: {r.coverage:.0%}   judge: {r.judge.score}/5   refused: {r.refused}")
+        print(f"    judge reasoning: {r.judge.reasoning[:120]}")
+    print()
+
+
+def main() -> int:
+    # Load .env from the project root (evals/ is one level down).
+    load_dotenv(Path(__file__).parent.parent / ".env")
     dataset = load_dataset()
     print(f"Running evals on {len(dataset)} questions...\n")
 
-    total_coverage = 0.0
-    total_judge = 0
-    refusal_correct = 0
-    refusal_expected = 0
-    refusal_actual_but_not_expected = 0
-    n = len(dataset)
-
+    results = []
     for i, item in enumerate(dataset, 1):
-        q = item["question"]
-        expected_kw = item.get("expected_keywords", [])
-        should_refuse = item.get("should_refuse", False)
+        results.append(evaluate(item))
+        show(i, len(dataset), results[-1])
 
-        try:
-            response = call_ask(q)
-        except Exception as e:
-            print(f"[{i}/{n}] {q}\n    ERROR: {e}\n")
-            continue
-
-        answer = response["answer"]
-        sources = response["sources"]
-        refused = is_refusal(answer)
-
-        coverage = keyword_coverage(answer, expected_kw) if not should_refuse else None
-        judge = llm_judge(q, expected_kw, answer) if not should_refuse else None
-
-        # Refusal accounting
-        if should_refuse:
-            refusal_expected += 1
-            if refused:
-                refusal_correct += 1
-        else:
-            if refused:
-                refusal_actual_but_not_expected += 1
-
-        print(f"[{i}/{n}] {q}")
-        print(f"    answer: {answer[:110]}...")
-        print(f"    sources: {sources}")
-        if should_refuse:
-            print(f"    should_refuse=True → refused={refused} {'✓' if refused else '✗ WRONG'}")
-        else:
-            print(f"    coverage: {coverage:.0%}   judge: {judge.score}/5   refused: {refused}")
-            print(f"    judge reasoning: {judge.reasoning[:120]}")
-            total_coverage += coverage
-            total_judge += judge.score
-        print()
-
-    non_refusal_questions = n - refusal_expected
+    s = summarize(results)
     print("=" * 60)
     print("SUMMARY")
-    print(f"  Non-refusal questions:      {non_refusal_questions}")
-    print(f"    Avg keyword coverage:     {(total_coverage / non_refusal_questions):.0%}" if non_refusal_questions else "    (none)")
-    print(f"    Avg judge score:          {(total_judge / non_refusal_questions):.2f}/5" if non_refusal_questions else "    (none)")
-    print(f"    Bad refusals (over-cautious): {refusal_actual_but_not_expected}")
-    print(f"  Should-refuse questions:    {refusal_expected}")
-    print(f"    Correctly refused:        {refusal_correct}/{refusal_expected}")
+    print(f"  Asked:                      {s.asked} of {len(results)}")
+    if s.errors:
+        print(f"  Could not ask:              {s.errors} (not counted in the averages)")
+    if s.coverage is None:
+        print("  Answerable questions:       none asked")
+    else:
+        print(f"  Avg keyword coverage:       {s.coverage:.0%}")
+        print(f"  Avg judge score:            {s.judge:.2f}/5")
+        print(f"  Bad refusals (over-cautious): {s.over_refusals}")
+    print(f"  Correctly refused:          {s.refused_correctly}/{s.should_refuse}")
+    return 1 if s.errors else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
